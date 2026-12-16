@@ -1,16 +1,15 @@
-import { getCfg, raiseAlert, resolveAlert, setSecret, sql } from "./db.ts";
+import { appCreds, getCfg, raiseAlert, resolveAlert, setSecret, sql } from "./db.ts";
 import { graph } from "./graph.ts";
 
 // One-time (re-runnable) token bootstrap:
 //   short-lived user token -> long-lived user token -> Page token + IG user id.
 // Reads META_APP_ID / META_APP_SECRET / META_SHORT_TOKEN from edge-function secrets.
 // Returns only non-secret facts.
-export async function bootstrap(body: { ig_username?: string }) {
-  const appId = Deno.env.get("META_APP_ID");
-  const appSecret = Deno.env.get("META_APP_SECRET");
-  const shortToken = Deno.env.get("META_SHORT_TOKEN");
+export async function bootstrap(body: { ig_username?: string; short_token?: string }) {
+  const { id: appId, secret: appSecret } = await appCreds();
+  const shortToken = body.short_token ?? Deno.env.get("META_SHORT_TOKEN");
   if (!appId || !appSecret || !shortToken) {
-    throw new Error("Missing edge-function secrets: need META_APP_ID, META_APP_SECRET and META_SHORT_TOKEN.");
+    throw new Error("Missing credentials: need app id + secret (Vault or env) and a short_token.");
   }
   const cfg = await getCfg();
   const v = cfg.api_version;

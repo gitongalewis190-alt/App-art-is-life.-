@@ -31,6 +31,14 @@ export async function getSecret(name: string): Promise<string | null> {
   return (r?.v as string | null) ?? null;
 }
 
+/** App credentials: edge-function env first, then Vault (meta_app_id / meta_app_secret). */
+export async function appCreds(): Promise<{ id: string | null; secret: string | null }> {
+  return {
+    id: Deno.env.get("META_APP_ID") ?? await getSecret("meta_app_id"),
+    secret: Deno.env.get("META_APP_SECRET") ?? await getSecret("meta_app_secret"),
+  };
+}
+
 export async function setSecret(name: string, value: string): Promise<void> {
   await sql`select ig.secret_set(${name}, ${value})`;
 }

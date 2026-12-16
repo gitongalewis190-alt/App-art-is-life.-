@@ -1,4 +1,4 @@
-import { type Cfg, getCfg, getSecret, logEvent, raiseAlert, resolveAlert, sql } from "./db.ts";
+import { appCreds, type Cfg, getCfg, getSecret, logEvent, raiseAlert, resolveAlert, sql } from "./db.ts";
 import { graph, GraphError, redact, RETRYABLE_SUBCODES, sleep } from "./graph.ts";
 import { bootstrap } from "./bootstrap.ts";
 
@@ -306,8 +306,7 @@ const OPTIONAL_SCOPES = ["instagram_manage_insights", "instagram_manage_comments
 async function health() {
   const cfg = await getCfg();
   const token = await getSecret("meta_page_token");
-  const appId = Deno.env.get("META_APP_ID");
-  const appSecret = Deno.env.get("META_APP_SECRET");
+  const { id: appId, secret: appSecret } = await appCreds();
   if (!cfg.ig_user_id || !token) {
     await raiseAlert("not_configured", "warn", "Instagram account not configured. Run the bootstrap action.");
     return { status: "not_configured" };
