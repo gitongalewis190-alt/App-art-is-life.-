@@ -151,18 +151,84 @@ async function ensureQuota(ctx: Ctx) {
   }
 }
 
+/** Fetch the media before asking Instagram to, so a bad file fails fast with a clear reason. */
+async function preflight(m: MediaItem, kind: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(m.url, { headers: m.type === "image" ? {} : { range: "bytes=0-1023" }, signal: AbortSignal.timeout(30_000) });
+  } catch {
+    throw new PostError(`Media not reachable: ${m.url}`, true);
+  }
+  if (!res.ok && res.status !== 206) throw new PostError(`Media URL returned HTTP ${res.status}: ${m.url}`, res.status >= 500);
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (m.type === "video") {
+    await res.body?.cancel();
+    if (!ct.startsWith("video/")) throw new PostError(`Video URL served as ${ct || "unknown"}: ${m.url}`, false);
+    return;
+  }
+  if (!ct.startsWith("image/jpeg")) throw new PostError(`Image must be JPEG, served as ${ct || "unknown"}: ${m.url}`, false);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.length > 8 * 1024 * 1024) throw new PostError(`Image over 8 MB (${bytes.length} bytes): ${m.url}`, false);
+  const dim = jpegSize(bytes);
+  if (!dim) throw new PostError(`Unreadable JPEG: ${m.url}`, false);
+  const ratio = dim.w / dim.h;
+  const story = kind === "story_image";
+  if (story ? Math.abs(ratio - 9 / 16) > 0.02 : ratio < 0.8 - 0.005 || ratio > 1.91 + 0.005) {
+    throw new PostError(
+      `Bad aspect ratio ${dim.w}x${dim.h} for ${kind} (${story ? "need 9:16" : "need 4:5 to 1.91:1"}): ${m.url}`,
+      false,
+    );
+  }
+}
+
+/** Read width/height from the JPEG start-of-frame marker. */
+function jpegSize(b: Uint8Array): { w: number; h: number } | null {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < b.length) {
+    if (b[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const mk = b[i + 1];
+    if (mk === 0xff) {
+      i++;
+      continue;
+    }
+    if (mk === 0xd8 || mk === 0x01 || (mk >= 0xd0 && mk <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    const len = (b[i + 2] << 8) | b[i + 3];
+    if (mk >= 0xc0 && mk <= 0xcf && mk !== 0xc4 && mk !== 0xc8 && mk !== 0xcc) {
+      return { h: (b[i + 5] << 8) | b[i + 6], w: (b[i + 7] << 8) | b[i + 8] };
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
 async function createContainer(ctx: Ctx, post: Row): Promise<string> {
-  const media = post.media as MediaItem[];
+  const media = post.media as MediaItem[] & Array<{ alt?: string; user_tags?: unknown }>;
   for (const m of media) {
     if (!/^https:\/\//i.test(m.url)) throw new PostError(`Media URL must be https: ${m.url}`, false);
+    await preflight(m, post.kind);
   }
   const caption = post.caption || undefined;
+  const ai = post.is_ai_generated === true ? true : undefined;
+  const tags = (v: unknown) => (Array.isArray(v) && v.length ? JSON.stringify(v) : undefined);
   const create = async (params: Record<string, string | boolean | undefined>) =>
     (await graph<{ id: string }>(ctx.v, "POST", `${ctx.igId}/media`, ctx.token, params)).id;
 
   switch (post.kind) {
     case "image":
-      return await create({ image_url: media[0].url, caption, alt_text: post.alt_text ?? undefined });
+      return await create({
+        image_url: media[0].url,
+        caption,
+        alt_text: post.alt_text ?? undefined,
+        user_tags: tags(post.user_tags ?? media[0].user_tags),
+        is_ai_generated: ai,
+      });
     case "reel":
       return await create({
         media_type: "REELS",
@@ -170,11 +236,13 @@ async function createContainer(ctx: Ctx, post: Row): Promise<string> {
         caption,
         share_to_feed: post.share_to_feed,
         cover_url: post.cover_url ?? undefined,
+        user_tags: tags(post.user_tags),
+        is_ai_generated: ai,
       });
     case "story_image":
-      return await create({ media_type: "STORIES", image_url: media[0].url });
+      return await create({ media_type: "STORIES", image_url: media[0].url, is_ai_generated: ai });
     case "story_video":
-      return await create({ media_type: "STORIES", video_url: media[0].url });
+      return await create({ media_type: "STORIES", video_url: media[0].url, is_ai_generated: ai });
     case "carousel": {
       let kids: string[] = post.child_container_ids ?? [];
       if (kids.length === 0) {
@@ -183,7 +251,12 @@ async function createContainer(ctx: Ctx, post: Row): Promise<string> {
             await create(
               m.type === "video"
                 ? { media_type: "VIDEO", video_url: m.url, is_carousel_item: true }
-                : { image_url: m.url, is_carousel_item: true },
+                : {
+                  image_url: m.url,
+                  is_carousel_item: true,
+                  alt_text: m.alt ?? undefined,
+                  user_tags: tags(m.user_tags),
+                },
             ),
           );
         }
@@ -198,7 +271,7 @@ async function createContainer(ctx: Ctx, post: Row): Promise<string> {
         }
         if (s.status_code !== "FINISHED") throw new Defer(60, "carousel items still processing");
       }
-      return await create({ media_type: "CAROUSEL", children: kids.join(","), caption });
+      return await create({ media_type: "CAROUSEL", children: kids.join(","), caption, is_ai_generated: ai });
     }
     default:
       throw new PostError(`Unsupported kind: ${post.kind}`, false);
